@@ -535,6 +535,9 @@ Notes
 - terminal-news: after restore,
     systemctl --user daemon-reload
     systemctl --user enable --now terminal-news.timer
+- daily-uptime: after restore,
+    systemctl --user daemon-reload
+    systemctl --user enable --now daily-uptime-idle.service daily-uptime-heartbeat.timer
 - Development apps (Cursor, Docker, nvm, …) are listed in packages/dev-apps.txt.
   Tick dev-apps in the restore picker to try automated install; leftover
   manual steps are printed at the end.
