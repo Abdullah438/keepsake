@@ -112,6 +112,12 @@ To cap disk use as well, set a total: `keepsake config set max_total 20G` (or `-
 - `⏸ held`: waiting for your approval (see below)
 - `— local only`: not in the bucket
 
+### Terminal UI
+
+Run `keepsake` on its own to browse your backups. `Enter` shows what takes up space in one and what changed since the one before it. From the list you can back up, upload or approve, verify, restore (with a preview) and delete. `?` lists the keys. Uploads keep going if you quit.
+
+It needs `python3`; every command works without it. In scripts, use `keepsake list --porcelain`.
+
 ### When a backup suddenly grows
 
 `backup --push` compares each snapshot with the last one you accepted. If it grew by more than 50% and 300 MB, the snapshot is kept locally but **not uploaded**, and a desktop notification names the files responsible.

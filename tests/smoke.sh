@@ -329,6 +329,17 @@ night n4 >/dev/null
 assert_dir "$GB/n4"
 
 # ---------------------------------------------------------------------------
+it "list --porcelain covers local, held and cloud-only snapshots"
+# ---------------------------------------------------------------------------
+mkdir -p "$GB/faraway"
+assert "says $'^n4\\t.*\\tpushed\\t$G/n4\$' k6 list --porcelain" "pushed row has name, state and path"
+assert "says $'^n2\\t.*\\theld\\t' k6 list --porcelain" "held row"
+assert "says $'^faraway\\t-\\tcloud\\t-\$' k6 list --porcelain" "cloud-only row"
+assert "! says faraway k6 list" "plain list shows local snapshots only"
+rm -rf "$GB/faraway"
+assert "says USAGE k6" "bare keepsake prints help when there is no terminal"
+
+# ---------------------------------------------------------------------------
 it "an interrupted upload alerts and is not called pushed"
 # ---------------------------------------------------------------------------
 : > "$SANDBOX/alerts"

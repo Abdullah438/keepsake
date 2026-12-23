@@ -2,7 +2,7 @@
 # keepsake — snapshot configs, packages, and dev-environment state, then put them back.
 set -euo pipefail
 
-VERSION="1.5.0"
+VERSION="1.6.0"
 
 SOURCE=${BASH_SOURCE[0]}
 while [[ -L $SOURCE ]]; do
@@ -93,6 +93,7 @@ usage() {
 ${C_BOLD}keepsake${C_RESET} ${C_DIM}v$VERSION${C_RESET} — snapshot configs, packages, and the rest of a working machine
 
 ${C_BOLD}USAGE${C_RESET}
+  keepsake                                     — terminal UI: browse, upload, verify, restore, delete
   keepsake backup  [--name NAME] [--dest DIR] [--groups LIST] [--with LIST] [--secrets] [--archive] [--push]
   keepsake restore SNAPSHOT [--groups LIST] [--with LIST] [--secrets] [--up] [--yes] [--dry-run] [--pull]
   keepsake clone   [SNAPSHOT] [--gh] [--dry-run]
@@ -101,7 +102,7 @@ ${C_BOLD}USAGE${C_RESET}
   keepsake delete  NAME [--local-only|--s3-only] [--dry-run]   (alias: rm)
   keepsake clean   [--older-than DAYS] [--dry-run]
   keepsake s3      configure ENVFILE | push [SNAPSHOT] [--secrets] [--no-verify] | pull NAME [--no-verify] | ls | prune [--keep N]
-  keepsake list    (alias: ls)   — newest first, shows S3 push status if s3 is configured
+  keepsake list    (alias: ls)   — newest first, shows S3 push status if s3 is configured (--porcelain for scripts)
   keepsake show    SNAPSHOT
   keepsake verify  SNAPSHOT
   keepsake status  [--groups LIST]
@@ -1000,74 +1001,72 @@ latest_snapshot_dir() {
   list_snapshot_dirs | tail -n1 | cut -f3
 }
 
-cmd_list() {
-  local dir=${DEST_OVERRIDE:-$DATA_DIR}
-  if [[ ! -d $dir ]]; then
-    warn "no snapshots yet in $dir"
-    return 0
-  fi
-
-  local -a entries=()
-  local epoch d when
-  while IFS=$'\t' read -r epoch when d; do
-    entries+=("$when"$'\t'"$d")
-  done < <(list_snapshot_dirs "$dir")
-
-  if (( ${#entries[@]} == 0 )); then
-    warn "no snapshots yet in $dir"
-    return 0
-  fi
-
+# Every snapshot, newest first: NAME<TAB>WHEN<TAB>STATE<TAB>PATH
+# STATE: pushed | unverified | held | local | unknown (remote unreachable)
+#        | none (no s3.conf) | cloud (only in the bucket; no WHEN or PATH)
+snapshot_rows() {
+  local dir=${DEST_OVERRIDE:-$DATA_DIR} when d n name state
   # Cross-reference against S3/R2 (best-effort, single remote listing).
-  # Skipped silently if s3 isn't configured, or times out if offline.
-  local -a remote_names=()
-  local check_remote=0
+  local -A remote_names=()
+  local check_remote=0 remote=""
   if declare -F s3_load_conf >/dev/null && s3_load_conf 2>/dev/null; then
     check_remote=1
-    local remote
     remote=$(s3_rclone_env 2>/dev/null && timeout 5 rclone lsf "r2:$(s3_remote_path '')" --dirs-only 2>/dev/null) \
       || check_remote=2   # offline: say so rather than claim "local only"
     while IFS= read -r n; do
-      [[ -n $n ]] && remote_names+=("${n%/}")
+      if [[ -n $n ]]; then remote_names["${n%/}"]=1; fi
     done <<< "$remote"
   fi
 
-  local header_fmt='%s%-28s %8s  %-25s'
-  (( check_remote )) && header_fmt+='  %s'
-  header_fmt+='%s\n'
-  if (( check_remote )); then
-    printf "$header_fmt" "$C_DIM" "NAME" "SIZE" "WHEN" "S3" "$C_RESET"
-  else
-    printf "$header_fmt" "$C_DIM" "NAME" "SIZE" "WHEN" "$C_RESET"
-  fi
-
-  local line name size mark n found
-  while IFS=$'\t' read -r when d; do
+  while IFS=$'\t' read -r _ when d; do
+    [[ -n $d ]] || continue
     name=$(basename "$d")
-    size=$(du -sh "$d" | cut -f1)
-    if (( check_remote )); then
-      found=0
-      for n in "${remote_names[@]}"; do
-        [[ $n == "$name" ]] && { found=1; break; }
-      done
-      # A folder in the bucket only proves an upload began; the pushed mark is
-      # written after verification.
-      if state_has "$d" held; then
-        mark="${C_YEL}⏸ held — keepsake approve${C_RESET}"
-      elif (( check_remote == 2 )); then
-        mark="${C_DIM}? could not reach remote${C_RESET}"
-      elif (( found )) && state_has "$d" pushed; then
-        mark="${C_GRN}✔ pushed${C_RESET}"
-      elif (( found )); then
-        mark="${C_YEL}… not verified${C_RESET}"
-      else
-        mark="${C_DIM}— local only${C_RESET}"
-      fi
-      printf '%-28s %8s  %-25s  %b\n' "$name" "$size" "$when" "$mark"
-    else
-      printf '%-28s %8s  %s\n' "$name" "$size" "$when"
+    # A folder in the bucket only proves an upload began; the pushed mark is
+    # written after verification.
+    if state_has "$d" held; then state=held
+    elif (( check_remote == 0 )); then state=none
+    elif (( check_remote == 2 )); then state=unknown
+    elif [[ -z ${remote_names["$name"]+x} ]]; then state=local
+    elif state_has "$d" pushed; then state=pushed
+    else state=unverified
     fi
-  done < <(printf '%s\n' "${entries[@]}" | tac)
+    unset "remote_names[$name]"
+    printf '%s\t%s\t%s\t%s\n' "$name" "$when" "$state" "$d"
+  done < <(list_snapshot_dirs "$dir" | tac)
+  for n in "${!remote_names[@]}"; do printf '%s\t-\tcloud\t-\n' "$n"; done | sort -r
+}
+
+cmd_list() {
+  local rows name when state path mark shown=0
+  rows=$(snapshot_rows)
+  if (( PORCELAIN )); then
+    [[ -z $rows ]] || printf '%s\n' "$rows"
+    return 0
+  fi
+  while IFS=$'\t' read -r name when state path; do
+    [[ -n $name && $state != cloud ]] || continue
+    case $state in
+      pushed)     mark="${C_GRN}✔ pushed${C_RESET}" ;;
+      unverified) mark="${C_YEL}… not verified${C_RESET}" ;;
+      held)       mark="${C_YEL}⏸ held — keepsake approve${C_RESET}" ;;
+      local)      mark="${C_DIM}— local only${C_RESET}" ;;
+      unknown)    mark="${C_DIM}? could not reach remote${C_RESET}" ;;
+      *)          mark="" ;;
+    esac
+    if (( ! shown )); then
+      printf '%s%-28s %8s  %-25s  %s%s\n' "$C_DIM" "NAME" "SIZE" "WHEN" "$([[ $state == none ]] || echo S3)" "$C_RESET"
+      shown=1
+    fi
+    printf '%-28s %8s  %-25s  %b\n' "$name" "$(du -sh "$path" | cut -f1)" "$when" "$mark"
+  done <<< "$rows"
+  (( shown )) || warn "no snapshots yet in ${DEST_OVERRIDE:-$DATA_DIR}"
+}
+
+have_ui() { command -v python3 >/dev/null 2>&1 && [[ -f $SCRIPT_DIR/lib/tui.py ]]; }
+
+cmd_ui() {
+  have_ui || die "the terminal UI needs python3"
+  KEEPSAKE_BIN="$SCRIPT_DIR/keepsake" exec python3 "$SCRIPT_DIR/lib/tui.py"
 }
 
 cmd_prune() {
@@ -1126,13 +1125,13 @@ cmd_delete() {
   local do_local=1 do_s3=1
   (( WANT_LOCAL_ONLY )) && do_s3=0
   (( WANT_S3_ONLY )) && do_local=0
-  local found=0
+  local any=0
 
   if (( do_local )); then
     local dir=${DEST_OVERRIDE:-$DATA_DIR} snap archive
     snap="$dir/$name"
     if [[ -d $snap ]]; then
-      found=1
+      any=1
       if (( DRY_RUN )); then
         printf '  would delete local  %s\n' "$snap"
       else
@@ -1142,7 +1141,7 @@ cmd_delete() {
       fi
       for archive in "$snap.tar.zst" "$snap.tar.xz"; do
         [[ -e $archive ]] || continue
-        found=1
+        any=1
         if (( DRY_RUN )); then
           printf '  would delete local  %s\n' "$archive"
         else
@@ -1162,8 +1161,8 @@ cmd_delete() {
       s3_rclone_env
       local remote
       remote="r2:$(s3_remote_path "$name")"
-      if rclone lsf "$remote" --max-depth 1 2>/dev/null | grep -q .; then
-        found=1
+      if [[ -n $(rclone lsf "$remote" --max-depth 1 2>/dev/null) ]]; then
+        any=1
         if (( DRY_RUN )); then
           printf '  would delete remote %s\n' "$remote"
         else
@@ -1179,7 +1178,7 @@ cmd_delete() {
     fi
   fi
 
-  (( found )) || die "nothing found named $name (local or remote)"
+  (( any )) || die "nothing found named $name (local or remote)"
   if (( DRY_RUN )); then ok "dry-run finished"; fi
 }
 
@@ -1549,6 +1548,7 @@ cmd_dconf() {
 # ---------------------------------------------------------------------------
 
 PORTABLE=0
+PORCELAIN=0
 POSITIONAL=()
 
 while [[ $# -gt 0 ]]; do
@@ -1562,6 +1562,7 @@ while [[ $# -gt 0 ]]; do
     --gh) WANT_GH=1; shift ;;
     --yes|-y) WANT_YES=1; shift ;;
     --portable) PORTABLE=1; shift ;;
+    --porcelain) PORCELAIN=1; shift ;;
     --no-verify) WANT_NO_VERIFY=1; shift ;;
     --push) WANT_PUSH=1; shift ;;
     --pull) WANT_PULL=1; shift ;;
@@ -1581,7 +1582,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 set -- "${POSITIONAL[@]+"${POSITIONAL[@]}"}"
-cmd=${1:-help}
+# Bare `keepsake` opens the UI in a terminal; anywhere else it prints help.
+cmd=help
+if [[ -t 0 && -t 1 ]] && have_ui; then cmd=ui; fi
+cmd=${1:-$cmd}
 shift || true
 
 case $cmd in
@@ -1590,6 +1594,7 @@ esac
 
 case $cmd in
   help) usage ;;
+  ui) cmd_ui ;;
   approve) cmd_approve "${1:-}" ;;
   install) cmd_install ;;
   edit) cmd_edit ;;
