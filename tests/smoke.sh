@@ -248,6 +248,50 @@ LISTED=$(HOME="$H" XDG_CONFIG_HOME="$H/.config" KEEPSAKE_DIR="$P" \
 assert "grep -q 2026-08-20 <<< \"\$LISTED\"" "newest snapshot is the first row"
 
 # ---------------------------------------------------------------------------
+it "a prune that deletes something exits 0 (regression: failed the systemd unit)"
+# ---------------------------------------------------------------------------
+HOME="$H" XDG_CONFIG_HOME="$H/.config" KEEPSAKE_DIR="$P" \
+  "$KEEPSAKE" prune --keep 2 >/dev/null 2>&1 && pass "prune exits 0" || fail "prune exited non-zero"
+assert_no "$P/workstation"
+
+# ---------------------------------------------------------------------------
+it "s3 prune deletes the oldest, and nothing when a date is unreadable"
+# ---------------------------------------------------------------------------
+# A stand-in rclone serving a local directory as the bucket.
+FAKE="$SANDBOX/fakebin"; BUCKET="$SANDBOX/bucket"
+mkdir -p "$FAKE" "$BUCKET"
+cat > "$FAKE/rclone" <<'SH'
+#!/usr/bin/env bash
+path=$FAKE_ROOT/${2#r2:}
+case $1 in
+  lsf)   [[ -z ${FAKE_FAIL_LIST:-} ]] || exit 1; ls -p "$path" ;;
+  cat)   [[ $2 != *"${FAKE_FAIL_CAT:-//}"* ]] || exit 1; cat "$path" ;;
+  purge) [[ -z ${FAKE_FAIL_PURGE:-} ]] || exit 1; rm -rf "$path" ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x "$FAKE/rclone"
+H5=$(new_home h5)
+mkdir -p "$H5/.config/keepsake"
+printf 'endpoint=x\nbucket=b\naccess_key=x\nsecret_key=x\n' > "$H5/.config/keepsake/s3.conf"
+for d in 01 02 03; do
+  mkdir -p "$BUCKET/b/snap$d/meta"
+  printf '2026-08-%sT10:00:00+00:00\n' "$d" > "$BUCKET/b/snap$d/meta/date"
+done
+s3prune() { HOME="$H5" XDG_CONFIG_HOME="$H5/.config" PATH="$FAKE:$PATH" FAKE_ROOT="$BUCKET" \
+              "$KEEPSAKE" s3 prune "$@" >/dev/null 2>&1; }
+
+FAKE_FAIL_CAT=snap03 s3prune --keep 2 && fail "unreadable date should exit non-zero" || pass "unreadable date aborts"
+assert_dir "$BUCKET/b/snap01"
+assert_dir "$BUCKET/b/snap03"
+FAKE_FAIL_LIST=1 s3prune --keep 2 && fail "failed listing should exit non-zero" || pass "failed listing aborts"
+FAKE_FAIL_PURGE=1 s3prune --keep 2 && fail "failed delete should exit non-zero" || pass "failed delete is reported"
+s3prune --keep 2 && pass "s3 prune exits 0" || fail "s3 prune exited non-zero"
+assert_no "$BUCKET/b/snap01"
+assert_dir "$BUCKET/b/snap02"
+assert_dir "$BUCKET/b/snap03"
+
+# ---------------------------------------------------------------------------
 it "s3 push never adds secrets to a snapshot that opted out (regression)"
 # ---------------------------------------------------------------------------
 # No s3.conf here, so the push cannot complete — the point is that it fails

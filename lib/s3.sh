@@ -313,13 +313,17 @@ cmd_s3_ls() {
 }
 
 # When a remote snapshot was taken, as epoch seconds — read from the object
-# it already carries (meta/date). Prints 0 if that can't be read, which sorts
-# it oldest and makes it the first thing prune drops.
+# it already carries (meta/date). Fails if that can't be read: guessing an age
+# here would let a network error get a new snapshot pruned as the oldest.
 s3_snapshot_epoch() {
   local name=$1 when=""
-  when=$(rclone cat "$(s3_data_remote "$name")/meta/date" 2>/dev/null | head -n1 || true)
-  [[ -n $when ]] || { printf '0\n'; return 0; }
-  date -d "$when" +%s 2>/dev/null || printf '0\n'
+  when=$(rclone cat "$(s3_data_remote "$name")/meta/date" 2>/dev/null | head -n1) || when=""
+  # Snapshots uploaded before a password was set are still plaintext.
+  if [[ -z $when ]] && s3_encrypted; then
+    when=$(rclone cat "r2:$(s3_remote_path "$name")/meta/date" 2>/dev/null | head -n1) || when=""
+  fi
+  [[ -n $when ]] || return 1
+  date -d "$when" +%s 2>/dev/null
 }
 
 cmd_s3_prune() {
@@ -332,23 +336,27 @@ cmd_s3_prune() {
 
   # Order by each snapshot's recorded date, never by name — a custom --name
   # is not time-sortable and name order would prune the wrong snapshots.
-  local names=() n
+  local listing
+  listing=$(rclone lsf "r2:${pfx}" --dirs-only) || die "could not list r2:${pfx} — nothing deleted"
+
+  local dated=() names=() n epoch
+  while IFS= read -r n; do
+    n=${n%/}
+    [[ -n $n ]] || continue
+    epoch=$(s3_snapshot_epoch "$n") \
+      || die "could not read the date of remote snapshot $n — nothing deleted (if it is a broken upload: keepsake delete $n --s3-only)"
+    dated+=("$epoch"$'\t'"$n")
+  done <<< "$listing"
   while IFS=$'\t' read -r _ n; do
     [[ -n $n ]] && names+=("$n")
-  done < <(
-    while IFS= read -r n; do
-      n=${n%/}
-      [[ -n $n ]] || continue
-      printf '%s\t%s\n' "$(s3_snapshot_epoch "$n")" "$n"
-    done < <(rclone lsf "r2:${pfx}" --dirs-only 2>/dev/null) | sort -n -k1,1
-  )
+  done < <(printf '%s\n' "${dated[@]}" | sort -n -k1,1)
   local total=${#names[@]}
   if (( total <= keep )); then
     info "$total remote snapshot(s), keeping $keep — nothing to prune"
     return 0
   fi
 
-  local drop=$(( total - keep )) i name
+  local drop=$(( total - keep )) i name failed=0
   info "$total remote snapshot(s), keeping $keep newest — pruning $drop"
   for (( i = 0; i < drop; i++ )); do
     name=${names[i]}
@@ -360,9 +368,11 @@ cmd_s3_prune() {
       ok "deleted $name"
     else
       warn "failed to delete $name"
+      failed=$(( failed + 1 ))
     fi
   done
-  (( DRY_RUN )) && ok "dry-run finished ($drop would be deleted)"
+  (( failed == 0 )) || die "$failed remote snapshot(s) could not be deleted"
+  if (( DRY_RUN )); then ok "dry-run finished ($drop would be deleted)"; fi
 }
 
 cmd_s3() {

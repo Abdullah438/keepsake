@@ -1071,7 +1071,7 @@ cmd_prune() {
     done
     ok "deleted $name"
   done
-  (( DRY_RUN )) && ok "dry-run finished ($drop would be deleted)"
+  if (( DRY_RUN )); then ok "dry-run finished ($drop would be deleted)"; fi
 }
 
 cmd_delete() {
@@ -1135,7 +1135,7 @@ cmd_delete() {
   fi
 
   (( found )) || die "nothing found named $name (local or remote)"
-  (( DRY_RUN )) && ok "dry-run finished"
+  if (( DRY_RUN )); then ok "dry-run finished"; fi
 }
 
 cmd_show() {
