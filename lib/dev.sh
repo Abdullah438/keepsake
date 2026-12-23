@@ -9,8 +9,9 @@ DEV_ROOT="${KEEPSAKE_DEV:-${DISTROHOP_DEV:-${dev_root:-$HOME/Dev}}}"
 # for sudo) — mainly for the systemd timer, where nothing else would ever
 # tell you a backup/restore came back incomplete.
 dev_notify() {
+  [[ ${KEEPSAKE_NOTIFY:-1} != 0 ]] || return 0
   command -v notify-send >/dev/null 2>&1 || return 0
-  notify-send -a keepsake "keepsake" "$1" 2>/dev/null || true
+  notify-send -a keepsake -u "${2:-normal}" "keepsake" "$1" 2>/dev/null || true
 }
 
 dev_have_tty() { [[ -t 0 && -c /dev/tty ]]; }
@@ -52,16 +53,35 @@ dev_bind_paths() {
   local rel
   if [[ -f $MANIFEST ]]; then
     while IFS= read -r rel; do
-      [[ -z $rel ]] && continue
+      [[ -z $rel || $rel == volume:* ]] && continue
       printf '%s\n' "$rel"
     done < <(parse_manifest dev)
   fi
   return 0
 }
 
+# Volumes of compose projects under DEV_ROOT, plus any `volume:NAME` line in
+# the manifest's [dev] section (for stacks that live somewhere else).
 dev_named_volumes() {
   command -v docker >/dev/null 2>&1 || return 0
   docker info >/dev/null 2>&1 || return 0
+  { dev_project_volumes; dev_manifest_volumes; } | sort -u
+}
+
+dev_manifest_volumes() {
+  [[ -f $MANIFEST ]] || return 0
+  local line
+  while IFS= read -r line; do
+    [[ $line == volume:* ]] || continue
+    if docker volume inspect "${line#volume:}" >/dev/null 2>&1; then
+      printf '%s\n' "${line#volume:}"
+    else
+      warn "manifest lists ${line}, but there is no such volume" >&2
+    fi
+  done < <(parse_manifest dev)
+}
+
+dev_project_volumes() {
   local name project
   while IFS='|' read -r name project; do
     [[ -z $name ]] && continue
@@ -263,6 +283,23 @@ dev_tar_image() {
   fi
 }
 
+# Whole-cluster dump to stdout. Local Supabase keeps its own service logs in
+# _supabase._analytics.log_events_*, which can reach tens of GB and are no use
+# in a restore, so their rows are left out (the empty tables are kept).
+# pg_dumpall can't skip a table, hence dumping that one database separately.
+dev_pg_dump() {
+  local cid=$1 user=$2 has_logs
+  has_logs=$(docker exec "$cid" psql -U "$user" -d _supabase -tAc \
+    "select 1 from pg_namespace where nspname = '_analytics'" 2>/dev/null || true)
+  if [[ $has_logs == 1 ]]; then
+    docker exec "$cid" pg_dumpall -U "$user" --exclude-database=_supabase \
+      && docker exec "$cid" pg_dump -U "$user" --create \
+        --exclude-table-data='_analytics.log_events_*' _supabase
+  else
+    docker exec "$cid" pg_dumpall -U "$user"
+  fi
+}
+
 # Logical dump per postgres volume — must run while containers are still up.
 dev_backup_pg_dumps() {
   local out=$1
@@ -277,8 +314,13 @@ dev_backup_pg_dumps() {
       user=$(docker exec "$cid" printenv POSTGRES_USER 2>/dev/null || echo postgres)
       info "pg_dumpall $name"
       (( DRY_RUN )) && continue
-      docker exec "$cid" pg_dumpall -U "$user" > "$out/volumes/${name}.sql" 2>/dev/null \
-        || warn "pg_dumpall failed for $name (volume tar is enough)"
+      # Into .partial first: a dump that dies halfway must not look finished.
+      if dev_pg_dump "$cid" "$user" 2>/dev/null | gzip > "$out/volumes/${name}.sql.gz.partial"; then
+        mv -f "$out/volumes/${name}.sql.gz.partial" "$out/volumes/${name}.sql.gz"
+      else
+        rm -f "$out/volumes/${name}.sql.gz.partial"
+        warn "pg_dumpall failed for $name (volume tar is enough)"
+      fi
     fi
   done < <(dev_named_volumes)
 }
@@ -400,7 +442,8 @@ dev_status() {
   printf '%s[dev]%s  %s%s%s\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$DEV_ROOT" "$C_RESET"
   local n
   n=$(dev_repos | wc -l)
-  printf '  repos     %s  (clone map — source stays on GitHub)\n' "$n"
+  printf '  repos     %s  (clone map, plus any work missing from the remote)\n' "$n"
+  printf '  no remote %s  (backed up whole)\n' "$({ work_loose; dev_repos | grep $'\t$' || true; } | wc -l)"
   dev_repos | while IFS=$'\t' read -r rel branch origin; do
     if [[ -z $origin ]]; then
       printf '    %s%-40s  %s  (no origin)%s\n' "$C_DIM" "$rel" "$branch" "$C_RESET"
@@ -429,6 +472,7 @@ dev_backup() {
 
   dev_write_inventory "$out"
   dev_backup_envs "$out"
+  dev_backup_work "$out" || warn "backup of unpushed work had errors"
   dev_backup_pg_dumps "$out"
 
   # Stop containers that touch the volumes / data dirs so the copies below
@@ -453,6 +497,7 @@ dev_backup() {
 # These directories hold secrets and database dumps — do not push them
 # to a public remote. Fine in a private repo you accept the risk for.
 envs/
+work/
 volumes/
 bind/
 dump.pm2
@@ -572,6 +617,7 @@ dev_restore() {
     "$clone" "${args[@]}" || warn "some clones failed (private remotes need: gh auth login)"
   fi
 
+  restore_wanted work && dev_restore_work "$snap"
   restore_wanted envs && dev_restore_envs "$snap"
   restore_wanted bind && dev_restore_bind "$snap"
   restore_wanted volumes && dev_restore_volumes "$snap"

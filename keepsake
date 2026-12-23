@@ -2,7 +2,7 @@
 # keepsake — snapshot configs, packages, and dev-environment state, then put them back.
 set -euo pipefail
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 
 SOURCE=${BASH_SOURCE[0]}
 while [[ -L $SOURCE ]]; do
@@ -51,6 +51,7 @@ WITH_GROUPS=""
 PICKED=""
 KEEP_N=""
 OLDER_THAN=""
+MAX_SIZE=""
 
 if [[ -t 1 ]]; then
   C_RESET=$'\033[0m'
@@ -95,7 +96,8 @@ ${C_BOLD}USAGE${C_RESET}
   keepsake backup  [--name NAME] [--dest DIR] [--groups LIST] [--with LIST] [--secrets] [--archive] [--push]
   keepsake restore SNAPSHOT [--groups LIST] [--with LIST] [--secrets] [--up] [--yes] [--dry-run] [--pull]
   keepsake clone   [SNAPSHOT] [--gh] [--dry-run]
-  keepsake prune   [--keep N] [--dry-run]
+  keepsake approve [NAME]                      — upload a snapshot held for growing too much
+  keepsake prune   [--keep N] [--max-size 20G] [--dry-run]
   keepsake delete  NAME [--local-only|--s3-only] [--dry-run]   (alias: rm)
   keepsake clean   [--older-than DAYS] [--dry-run]
   keepsake s3      configure ENVFILE | push [SNAPSHOT] [--secrets] [--no-verify] | pull NAME [--no-verify] | ls | prune [--keep N]
@@ -116,12 +118,14 @@ ${C_BOLD}BACKUP GROUPS${C_RESET}  (default: ${DEFAULT_GROUPS[*]})
   gtk          gtk-3/4 settings
   editor       Cursor settings.json
   packages     pacman/dnf/apt/zypper + AUR + flatpak lists (always dumped on backup)
-  dev          ~/Dev clone map (GitHub remotes + folder tree), .env files, docker volumes
+  dev          ~/Dev clone map, code not on a remote, .env files, docker volumes
   secrets      ssh private keys, gh hosts, rclone.conf  ${C_DIM}(opt-in)${C_RESET}
   extra        whatever you add under [extra] in the manifest
 
 ${C_BOLD}SETTINGS${C_RESET}  (keepsake config get|set KEY VALUE)
   dev_root     where your dev tree lives (default: ~/Dev, or \$KEEPSAKE_DEV for a one-off override)
+  max_growth   hold the upload when a snapshot grows more than this percent (default: 50, 0 = off)
+  max_total    prune the oldest snapshots beyond this total size, e.g. 20G (default: no limit)
 
 ${C_BOLD}EXAMPLES${C_RESET}
   keepsake backup --name workstation
@@ -216,7 +220,7 @@ restore_wanted() {
 restore_default_on() {
   local id=$1
   case $id in
-    core|apps|gtk|editor|clone|envs|bind|volumes|files|dev-apps) return 0 ;;
+    core|apps|gtk|editor|clone|work|envs|bind|volumes|files|dev-apps) return 0 ;;
     secrets) (( WANT_SECRETS )) && return 0; group_wanted secrets && return 0; return 1 ;;
     *) return 1 ;;
   esac
@@ -259,6 +263,7 @@ restore_collect_items() {
   fi
 
   [[ -x $snap/dev/clone-dev.sh ]] && add_restore_item clone "rebuild ~/Dev from GitHub remotes"
+  [[ -s $snap/dev/work/FULL.tsv || -s $snap/dev/work/REPOS.txt ]] && add_restore_item work "code with no remote, unpushed and uncommitted work"
   if [[ -d $snap/dev/envs ]] && [[ -n $(find "$snap/dev/envs" -type f -print -quit 2>/dev/null) ]]; then
     add_restore_item envs "restore .env / .npmrc files"
   fi
@@ -286,7 +291,7 @@ restore_pick_or_default() {
           sel+=(packages)
         fi
         ;;
-      dev) sel+=(clone envs bind volumes) ;;
+      dev) sel+=(clone work envs bind volumes) ;;
       *) sel+=("$x") ;;
     esac
   done
@@ -299,7 +304,9 @@ if [[ -f $SCRIPT_DIR/lib/conf.sh ]]; then
 fi
 
 dev_root=""
-conf_load_kv "$SETTINGS_CONF" dev_root 2>/dev/null || true
+max_growth=""
+max_total=""
+conf_load_kv "$SETTINGS_CONF" dev_root max_growth max_total 2>/dev/null || true
 
 # shellcheck source=lib/ui.sh
 if [[ -f $SCRIPT_DIR/lib/ui.sh ]]; then
@@ -316,6 +323,14 @@ fi
 # shellcheck source=lib/dev.sh
 if [[ -f $SCRIPT_DIR/lib/dev.sh ]]; then
   source "$SCRIPT_DIR/lib/dev.sh"
+fi
+# shellcheck source=lib/dev-work.sh
+if [[ -f $SCRIPT_DIR/lib/dev-work.sh ]]; then
+  source "$SCRIPT_DIR/lib/dev-work.sh"
+fi
+# shellcheck source=lib/guard.sh
+if [[ -f $SCRIPT_DIR/lib/guard.sh ]]; then
+  source "$SCRIPT_DIR/lib/guard.sh"
 fi
 # shellcheck source=lib/s3.sh
 if [[ -f $SCRIPT_DIR/lib/s3.sh ]]; then
@@ -763,7 +778,9 @@ cmd_config() {
   local sub=${1:-} key=${2:-} val=${3:-}
   case $key in
     dev_root|'') ;;
-    *) die "unknown setting: $key (known: dev_root)" ;;
+    max_growth) [[ $sub != set || $val =~ ^[0-9]+$ ]] || die "max_growth is a percentage, e.g. 50 (0 = off)" ;;
+    max_total)  [[ $sub != set ]] || parse_size "$val" >/dev/null ;;
+    *) die "unknown setting: $key (known: dev_root, max_growth, max_total)" ;;
   esac
   case $sub in
     get)
@@ -908,7 +925,10 @@ cmd_backup() {
   fi
 
   if group_wanted dev && declare -F dev_backup >/dev/null; then
-    dev_backup "$dest" || warn "dev group backup had errors — the rest of the snapshot is intact"
+    dev_backup "$dest" || {
+      warn "dev group backup had errors — the rest of the snapshot is intact"
+      if unattended; then dev_notify "Backup $name is incomplete: the ~/Dev part had errors" critical; fi
+    }
   fi
 
   write_checksums "$dest"
@@ -932,7 +952,8 @@ cmd_backup() {
 
   ok "copied $copied items  $(du -sh "$dest" | cut -f1)"
 
-  if (( WANT_PUSH )); then
+  if growth_gate "$dest" && (( WANT_PUSH )); then
+    STAGE=push
     declare -F s3_push_dir >/dev/null || die "s3 push unavailable (lib/s3.sh missing)"
     s3_push_dir "$dest"
   fi
@@ -1004,7 +1025,8 @@ cmd_list() {
   if declare -F s3_load_conf >/dev/null && s3_load_conf 2>/dev/null; then
     check_remote=1
     local remote
-    remote=$(s3_rclone_env 2>/dev/null && timeout 5 rclone lsf "r2:$(s3_remote_path '')" --dirs-only 2>/dev/null)
+    remote=$(s3_rclone_env 2>/dev/null && timeout 5 rclone lsf "r2:$(s3_remote_path '')" --dirs-only 2>/dev/null) \
+      || check_remote=2   # offline: say so rather than claim "local only"
     while IFS= read -r n; do
       [[ -n $n ]] && remote_names+=("${n%/}")
     done <<< "$remote"
@@ -1028,8 +1050,16 @@ cmd_list() {
       for n in "${remote_names[@]}"; do
         [[ $n == "$name" ]] && { found=1; break; }
       done
-      if (( found )); then
+      # A folder in the bucket only proves an upload began; the pushed mark is
+      # written after verification.
+      if state_has "$d" held; then
+        mark="${C_YEL}⏸ held — keepsake approve${C_RESET}"
+      elif (( check_remote == 2 )); then
+        mark="${C_DIM}? could not reach remote${C_RESET}"
+      elif (( found )) && state_has "$d" pushed; then
         mark="${C_GRN}✔ pushed${C_RESET}"
+      elif (( found )); then
+        mark="${C_YEL}… not verified${C_RESET}"
       else
         mark="${C_DIM}— local only${C_RESET}"
       fi
@@ -1051,22 +1081,36 @@ cmd_prune() {
 
   local snaps=() epoch when d
   while IFS=$'\t' read -r epoch when d; do snaps+=("$d"); done < <(list_snapshot_dirs "$dir")
-  local total=${#snaps[@]}
-  if (( total <= keep )); then
+  local total=${#snaps[@]} max
+  max=$(parse_size "${MAX_SIZE:-${max_total:-}}")
+
+  # Held snapshots are the oversized ones, so the size limit must not trade
+  # the last accepted snapshot for them.
+  local accepted="" sized="" bytes
+  for d in "${snaps[@]}"; do
+    state_has "$d" held || accepted=$d
+    bytes=0
+    (( max )) && bytes=$(bytes_of "$d")
+    sized+="${bytes:-0}"$'\t'"$d"$'\n'
+  done
+  local -a doomed=()
+  mapfile -t doomed < <(printf '%s' "$sized" | prune_choose "$keep" "$max" "$accepted")
+  if (( ${#doomed[@]} == 0 )); then
     info "$total snapshot(s), keeping $keep — nothing to prune"
     return 0
   fi
 
-  local drop=$(( total - keep )) i name archive
-  info "$total snapshot(s), keeping $keep newest — pruning $drop"
-  for (( i = 0; i < drop; i++ )); do
-    name=$(basename "${snaps[i]}")
+  local drop=${#doomed[@]} name archive
+  info "$total snapshot(s) — pruning the $drop oldest"
+  for d in "${doomed[@]}"; do
+    name=$(basename "$d")
     if (( DRY_RUN )); then
       printf '  would delete %s\n' "$name"
       continue
     fi
-    rm -rf -- "${snaps[i]}"
-    for archive in "${snaps[i]}.tar.zst" "${snaps[i]}.tar.xz"; do
+    rm -rf -- "$d"
+    state_clear "$d" held pushed
+    for archive in "$d.tar.zst" "$d.tar.xz"; do
       [[ -e $archive ]] && rm -f -- "$archive"
     done
     ok "deleted $name"
@@ -1093,6 +1137,7 @@ cmd_delete() {
         printf '  would delete local  %s\n' "$snap"
       else
         rm -rf -- "$snap"
+        state_clear "$snap" held pushed
         ok "deleted local $name"
       fi
       for archive in "$snap.tar.zst" "$snap.tar.xz"; do
@@ -1527,6 +1572,7 @@ while [[ $# -gt 0 ]]; do
     --groups) GROUPS_OVERRIDE=${2:?}; shift 2 ;;
     --with) WITH_GROUPS=${2:?}; shift 2 ;;
     --keep) KEEP_N=${2:?}; shift 2 ;;
+    --max-size) MAX_SIZE=${2:?}; shift 2 ;;
     --older-than) OLDER_THAN=${2:?}; shift 2 ;;
     --) shift; POSITIONAL+=("$@"); break ;;
     -*) die "unknown flag: $1" ;;
@@ -1539,7 +1585,12 @@ cmd=${1:-help}
 shift || true
 
 case $cmd in
+  backup|prune|approve|s3) (( DRY_RUN )) || trap 'alert_on_failure $? "$cmd"' EXIT ;;
+esac
+
+case $cmd in
   help) usage ;;
+  approve) cmd_approve "${1:-}" ;;
   install) cmd_install ;;
   edit) cmd_edit ;;
   status) cmd_status ;;

@@ -212,11 +212,16 @@ s3_push_dir() {
     rclone copy "$snap" "$dest" --dry-run -P
     return 0
   fi
+  # `list` says "pushed" only on the strength of this mark, so it must not
+  # survive from an earlier push while a new one is under way.
+  state_clear "$snap" pushed
   rclone copy "$snap" "$dest" -P --s3-no-check-bucket
   if (( ! WANT_NO_VERIFY )); then
     info "verifying upload"
     s3_verify "$snap" "$name" --one-way || die "verification FAILED for $name — re-run: keepsake s3 push $name"
+    state_set "$snap" pushed
   fi
+  state_clear "$snap" held
   ok "uploaded $name  ($(du -sh "$snap" | cut -f1))"
   info "pull later with:  keepsake s3 pull $name"
 }
@@ -294,6 +299,7 @@ cmd_s3_pull() {
     else
       s3_verify "$dest" "$name" || die "verification FAILED for $dest — re-run: keepsake s3 pull $name"
     fi
+    state_set "$dest" pushed
   fi
   # Wrong password decrypts to noise rather than failing outright — say so
   # here instead of letting restore choke on a garbled manifest.
@@ -350,16 +356,30 @@ cmd_s3_prune() {
   while IFS=$'\t' read -r _ n; do
     [[ -n $n ]] && names+=("$n")
   done < <(printf '%s\n' "${dated[@]}" | sort -n -k1,1)
-  local total=${#names[@]}
-  if (( total <= keep )); then
+  local total=${#names[@]} max
+  max=$(parse_size "${MAX_SIZE:-${max_total:-}}")
+
+  # Sizes cost one listing per snapshot, so only ask when a limit is set.
+  local sized="" bytes
+  for n in "${names[@]}"; do
+    bytes=0
+    if (( max )); then
+      bytes=$(rclone size --json "r2:$(s3_remote_path "$n")" 2>/dev/null | sed -n 's/.*"bytes": *\([0-9]*\).*/\1/p') || bytes=""
+      [[ -n $bytes ]] || die "could not read the size of remote snapshot $n — nothing deleted"
+    fi
+    sized+="$bytes"$'\t'"$n"$'\n'
+  done
+
+  local -a doomed=()
+  mapfile -t doomed < <(printf '%s' "$sized" | prune_choose "$keep" "$max")
+  if (( ${#doomed[@]} == 0 )); then
     info "$total remote snapshot(s), keeping $keep — nothing to prune"
     return 0
   fi
 
-  local drop=$(( total - keep )) i name failed=0
-  info "$total remote snapshot(s), keeping $keep newest — pruning $drop"
-  for (( i = 0; i < drop; i++ )); do
-    name=${names[i]}
+  local drop=${#doomed[@]} name failed=0
+  info "$total remote snapshot(s) — pruning the $drop oldest"
+  for name in "${doomed[@]}"; do
     if (( DRY_RUN )); then
       printf '  would delete r2:%s\n' "$(s3_remote_path "$name")"
       continue

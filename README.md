@@ -81,13 +81,17 @@ Default groups are `core apps gtk editor packages dev`. Secrets are opt-in (`--s
 
 `--push` uploads the snapshot to S3/R2 right after it's written (same as running `keepsake s3 push NAME` afterward) — see [S3 / Cloudflare R2](#s3--cloudflare-r2) for setup. It does not force `--secrets`; only what you told `backup` to include gets uploaded.
 
-Your dev tree's git trees are never copied — that's what GitHub is for. The snapshot records each remote and folder (e.g. `Fullstack/myapp`, `Python/mylib`, …) plus a `clone-dev.sh` that rebuilds the tree from scratch.
+Repos with a remote are never copied whole — that's what GitHub is for. The snapshot records each remote and folder (e.g. `Fullstack/myapp`, `Python/mylib`, …) plus a `clone-dev.sh` that rebuilds the tree from scratch.
 
 `.env` files and docker volumes *are* copied (they are not in git, and nobody enjoys reconstructing a `.env` from memory). They sit under `dev/envs` and `dev/volumes` and are gitignored so a public push of this app does not leak them.
 
 Backup also writes `packages/dev-apps.json` — Cursor, VS Code, Docker, nvm, pyenv, and similar tools that were on the machine, with enough detail to try an automated reinstall later.
 
 Copy `~/Backups/keepsake/` onto a USB if you want an offline copy. The clone map (`dev/repos.tsv`, `dev/clone-dev.sh`) lives inside the snapshot.
+
+Cloning only brings back what was pushed, so `dev/work/` holds the rest: folders that aren't in git and repos with no `origin` are saved whole, and every other repo gets its unpushed commits, uncommitted changes, untracked files and stashes. `restore` puts them back after cloning. It skips any folder that already exists and any repo with local changes, and leaves stashes as patch files for you to apply. Untracked files over 200 MB are skipped with a warning.
+
+Docker volumes of projects under `~/Dev` are found automatically. For one that lives elsewhere, add `volume:NAME` under `[dev]` in the manifest. Local Supabase's own service logs are left out of the SQL dump; they can reach tens of gigabytes.
 
 Every backup writes a `SHA256SUMS` covering the whole snapshot, so you can ask whether one is still intact before you restore from it:
 
@@ -99,7 +103,26 @@ Pass `--no-verify` to `backup` to skip checksumming (and to `s3 push`/`s3 pull` 
 
 Old snapshots pile up — `keepsake prune` deletes everything but the 10 most recent (`--keep N` to change that, `--dry-run` to preview). Both `prune` and `s3 prune` order snapshots by the date recorded inside them, not by name, so a custom `--name` never confuses "oldest".
 
-`keepsake list` (alias `ls`) shows every local snapshot, newest first, with its size. If `s3.conf` is set up it also checks the remote (one `rclone` call, 5s timeout) and marks each snapshot `✔ pushed` or `— local only`, so you never have to wonder if last night's backup actually made it off the machine.
+To cap disk use as well, set a total: `keepsake config set max_total 20G` (or `--max-size 20G` for one run). The oldest snapshots go first, and the 3 newest always stay, even if they exceed the limit.
+
+`keepsake list` (alias `ls`) shows every local snapshot, newest first, with its size. If `s3.conf` is set up it also checks the remote (one `rclone` call, 5s timeout) and marks each snapshot, so you never have to wonder if last night's backup actually made it off the machine:
+
+- `✔ pushed`: uploaded and verified
+- `… not verified`: an upload started but was never confirmed. Run `keepsake s3 push NAME` to finish and check it. Snapshots pushed before 1.5.0 or from another machine show this too.
+- `⏸ held`: waiting for your approval (see below)
+- `— local only`: not in the bucket
+
+### When a backup suddenly grows
+
+`backup --push` compares each snapshot with the last one you accepted. If it grew by more than 50% and 300 MB, the snapshot is kept locally but **not uploaded**, and a desktop notification names the files responsible.
+
+```bash
+keepsake approve          # what is waiting, and why
+keepsake approve NAME     # upload it; this becomes the new normal
+keepsake delete NAME      # or throw it away
+```
+
+In a terminal it asks instead. `--yes` skips the check, and `keepsake config set max_growth 100` changes the percentage (`0` turns it off).
 
 ```bash
 keepsake list
@@ -191,7 +214,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now keepsake-backup.timer
 ```
 
-Requires `s3.conf` to already be set up (see above). Defaults to 21:00 daily — edit `OnCalendar=` in `keepsake-backup.timer` to change it. `Persistent=true` means a missed run (machine off/asleep) fires as soon as the session is back.
+A failed backup or upload raises a desktop notification (`KEEPSAKE_NOTIFY=0` turns them off). Requires `s3.conf` to already be set up (see above). Defaults to 21:00 daily — edit `OnCalendar=` in `keepsake-backup.timer` to change it. `Persistent=true` means a missed run (machine off/asleep) fires as soon as the session is back.
 
 ```bash
 systemctl --user list-timers keepsake-backup.timer   # confirm next run

@@ -13,6 +13,7 @@ set -uo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 KEEPSAKE="$REPO/keepsake"
+export KEEPSAKE_NOTIFY=0   # no desktop popups from test runs
 
 PASS=0
 FAIL=0
@@ -267,6 +268,9 @@ case $1 in
   lsf)   [[ -z ${FAKE_FAIL_LIST:-} ]] || exit 1; ls -p "$path" ;;
   cat)   [[ $2 != *"${FAKE_FAIL_CAT:-//}"* ]] || exit 1; cat "$path" ;;
   purge) [[ -z ${FAKE_FAIL_PURGE:-} ]] || exit 1; rm -rf "$path" ;;
+  copy)  dest=$FAKE_ROOT/${3#r2:}; mkdir -p "$dest"; cp -a "$2/." "$dest/"; [[ -z ${FAKE_FAIL_COPY:-} ]] ;;
+  check) diff -rq "$2" "$FAKE_ROOT/${3#r2:}" >/dev/null ;;
+  size)  printf '{"count":1,"bytes":%s}\n' "$(du -sb "$FAKE_ROOT/${3#r2:}" | cut -f1)" ;;
   *) exit 1 ;;
 esac
 SH
@@ -292,12 +296,106 @@ assert_dir "$BUCKET/b/snap02"
 assert_dir "$BUCKET/b/snap03"
 
 # ---------------------------------------------------------------------------
+it "a snapshot that suddenly grows is not uploaded until approved"
+# ---------------------------------------------------------------------------
+H6=$(new_home h6); mkdir -p "$H6/.config/keepsake" "$H6/data"
+cp "$H5/.config/keepsake/s3.conf" "$H6/.config/keepsake/"
+printf '[core]\ndata\n' > "$H6/.config/keepsake/manifest.conf"
+printf '#!/bin/sh\nshift 4; echo "$@" >> "%s/alerts"\n' "$SANDBOX" > "$FAKE/notify-send"; chmod +x "$FAKE/notify-send"
+G="$SANDBOX/guard"; GB="$BUCKET/b"
+k6() { HOME="$H6" XDG_CONFIG_HOME="$H6/.config" KEEPSAKE_DIR="$G" PATH="$FAKE:$PATH" FAKE_ROOT="$BUCKET" \
+         KEEPSAKE_NOTIFY=1 KEEPSAKE_GROWTH_MIN=3000000 "$KEEPSAKE" "$@" </dev/null 2>&1; }
+night() { k6 backup --name "$1" --groups core --push; }
+# Captured first: `cmd | grep -q` races under pipefail.
+says() { local want=$1 out; shift; out=$("$@") || true; grep -q -- "$want" <<< "$out"; }
+listed() { says "^$1 .*$2" k6 list; }
+truncate -s 1M "$H6/data/db"
+night n1 >/dev/null && pass "normal night exits 0" || fail "normal night failed"
+assert_dir "$GB/n1"
+assert "listed n1 'pushed'" "verified upload is listed as pushed"
+truncate -s 9M "$H6/data/db"
+night n2 >/dev/null && pass "held night still exits 0" || fail "held night failed"
+assert_dir "$G/n2"
+assert_no "$GB/n2"
+assert "grep -q 'files/data/db' '$SANDBOX/alerts'" "the alert names the file that grew"
+night n3 >/dev/null
+assert_no "$GB/n3"
+assert "listed n3 'held'" "a second oversized night is held too"
+assert "says n2 k6 approve" "approve lists what is waiting"
+k6 approve n3 >/dev/null
+assert_dir "$GB/n3"
+assert "listed n3 'pushed'" "approved snapshot is uploaded and verified"
+night n4 >/dev/null
+assert_dir "$GB/n4"
+
+# ---------------------------------------------------------------------------
+it "an interrupted upload alerts and is not called pushed"
+# ---------------------------------------------------------------------------
+: > "$SANDBOX/alerts"
+FAKE_FAIL_COPY=1 night n5 >/dev/null && fail "failed upload should exit non-zero" || pass "failed upload exits non-zero"
+assert "grep -q 'cloud upload failed' '$SANDBOX/alerts'" "failed upload raises an alert"
+assert "listed n5 'not verified'" "listed as not verified"
+assert "FAKE_FAIL_LIST=1 listed n4 'could not reach'" "offline is not reported as local only"
+
+# ---------------------------------------------------------------------------
+it "prune honours a total size limit but keeps recent snapshots"
+# ---------------------------------------------------------------------------
+assert "says 'not a size' k6 config set max_total nonsense" "bad size is refused"
+k6 config set max_total 20M >/dev/null   # n1=1M, n2..n5=9M each
+k6 prune >/dev/null; k6 s3 prune >/dev/null
+assert "[[ \$(ls '$G') == \$'n3\\nn4\\nn5' ]]" "local: oldest dropped, 3 newest kept although over the limit"
+assert_no "$GB/n1"
+assert_dir "$GB/n3"
+k6 config set max_total 0 >/dev/null
+night n6 >/dev/null; truncate -s 25M "$H6/data/db"; for n in n7 n8 n9; do night $n >/dev/null; done
+k6 prune --max-size 10M >/dev/null
+assert_dir "$G/n6"
+assert_no "$G/n5"
+
+# ---------------------------------------------------------------------------
 it "s3 push never adds secrets to a snapshot that opted out (regression)"
 # ---------------------------------------------------------------------------
 # No s3.conf here, so the push cannot complete — the point is that it fails
 # *without* having written ssh keys into the snapshot on its way out.
 run "$H" s3 push plain >/dev/null 2>&1
 assert_no "$SNAP/secrets"
+
+# ---------------------------------------------------------------------------
+it "work that is on no remote survives a backup and restore"
+# ---------------------------------------------------------------------------
+if command -v git >/dev/null 2>&1; then
+  HW=$(new_home hw)
+  g() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@"; }
+  R="$SANDBOX/remote.git"; g init -q --bare "$R"
+  D="$HW/Dev"; mkdir -p "$D/loose/sub/node_modules/x" "$D/group/plain"
+  echo loose > "$D/loose/sub/a.txt"; echo junk > "$D/loose/sub/node_modules/x/j"
+  echo stray > "$D/group/stray.txt"; echo plain > "$D/group/plain/p.txt"
+  g init -q "$D/noremote"; (cd "$D/noremote" && echo 1 > f && g add f && g commit -qm one && echo wip > new)
+  g clone -q "$R" "$D/group/app" 2>/dev/null
+  (cd "$D/group/app" && echo base > f && printf '\0bin' > b && g add . && g commit -qm base && g push -q origin HEAD:main
+   g fetch -q; g checkout -q -b side; echo side > s; g add s; g commit -qm side
+   g checkout -q main; echo two > g; g add g; g commit -qm unpushed
+   echo stashed >> f; g stash -q; echo dirty >> f; printf '\0new' > b; mkdir -p "a dir"; echo u > "a dir/ü.txt")
+  g clone -q "$R" "$D/clean"
+  run "$HW" backup --name work --groups dev >/dev/null 2>&1
+  W="$SANDBOX/snapshots/work/dev/work"
+  assert_file "$W/full/loose.tar.gz"
+  assert_no "$W/repos/clean"
+  assert "! tar -tzf '$W/full/loose.tar.gz' | grep -q node_modules" "node_modules left out"
+  assert_file "$W/repos/group/app/stash-0.patch"
+
+  mv "$D" "$HW/Dev.orig"; mkdir "$D"; O="$HW/Dev.orig"
+  run "$HW" restore work --groups dev --yes >/dev/null 2>&1
+  assert "[[ \$(cat '$D/loose/sub/a.txt') == loose && \$(cat '$D/group/stray.txt') == stray && -f '$D/group/plain/p.txt' ]]" "folders outside git restored"
+  assert "[[ \$(git -C '$D/noremote' log --oneline | wc -l) == 1 && -f '$D/noremote/new' ]]" "repo without a remote restored with its history"
+  assert "[[ \$(git -C '$D/group/app' rev-parse main side) == \$(git -C '$O/group/app' rev-parse main side) ]]" "unpushed commits restored on every branch"
+  assert "[[ \$(git -C '$D/group/app' status --porcelain) == \$(git -C '$O/group/app' status --porcelain) ]]" "uncommitted state matches"
+  assert "cmp -s '$D/group/app/b' '$O/group/app/b' && cmp -s '$D/group/app/f' '$O/group/app/f' && [[ -f '$D/group/app/a dir/ü.txt' ]]" "changed, binary and untracked files match"
+
+  echo mine > "$D/loose/sub/a.txt"; echo mine >> "$D/group/app/f"; B=$(md5sum < "$D/group/app/f")
+  run "$HW" restore work --groups dev --yes >/dev/null 2>&1
+  assert "[[ \$(cat '$D/loose/sub/a.txt') == mine && '$B' == \$(md5sum < '$D/group/app/f') ]]" "a second restore overwrites nothing"
+fi
 
 # ---------------------------------------------------------------------------
 it "works on a host with only bash, rsync and coreutils"
